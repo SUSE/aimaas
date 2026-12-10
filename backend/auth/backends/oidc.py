@@ -14,7 +14,7 @@ login. Email addresses only link accounts if the IdP says they are verified (SUS
 then only unbound accounts without a local password.
 """
 import logging
-from typing import Optional
+from typing import List, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import DataError, IntegrityError
@@ -103,6 +103,12 @@ class Backend(AbstractBackend):
             )).scalars().all()
             users = [u for u in users if not self._has_local_password(u)]
             if len(users) > 1:
+                chosen = self._pick_case_variant(users, claims)
+                if chosen is not None:
+                    LOGGER.warning("communityUid %s matches %s, linking %r", community_uid,
+                                   [u.username for u in users], chosen.username)
+                    users = [chosen]
+            if len(users) > 1:
                 raise OIDCLoginError(
                     f'Your {settings.oidc.display_name} account matches several aimaas accounts '
                     f'({community_uid}). Please contact an administrator.'
@@ -123,6 +129,20 @@ class Backend(AbstractBackend):
                 'Please contact an administrator.'
             )
         return user
+
+    @staticmethod
+    def _pick_case_variant(users: List[User], claims: dict) -> Optional[User]:
+        """
+        Several accounts are named like communityUid, differing only in case (e.g. one created by
+        hand, one by an LDAP login). Prefer the exact name, which LDAP logins use, then the same
+        email address. Both only choose among accounts named after this person.
+        """
+        for matches in (lambda u: u.username == claims['communityUid'],
+                        lambda u: u.email.lower() == claims['email'].lower()):
+            found = [u for u in users if matches(u)]
+            if len(found) == 1:
+                return found[0]
+        return None
 
     def update_user(self, user: User, claims: dict) -> User:
         if (user.oidc_issuer, user.oidc_sub) != (claims['iss'], claims['sub']):

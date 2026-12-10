@@ -821,9 +821,19 @@ class TestClaimsMapping:
         dbsession.refresh(old)
         assert old.oidc_sub == "old-sub"
 
+    def test_case_variants_prefer_exact_name(self, dbsession):
+        add_user(dbsession, "Alice-C", "alice@example.com")
+        exact = add_user(dbsession, "alice-c", "1@example.com")
+        assert self.authenticate(dbsession).id == exact.id
+
+    def test_case_variants_then_email(self, dbsession):
+        add_user(dbsession, "Alice-C", "1@example.com")
+        same_email = add_user(dbsession, "ALICE-C", "alice@example.com")
+        assert self.authenticate(dbsession).id == same_email.id
+
     def test_ambiguous_username(self, dbsession):
-        add_user(dbsession, "alice-c", "1@example.com")
-        add_user(dbsession, "Alice-C", "2@example.com")
+        add_user(dbsession, "Alice-C", "1@example.com")
+        add_user(dbsession, "ALICE-C", "2@example.com")
         with pytest.raises(OIDCLoginError, match="several"):
             self.authenticate(dbsession)
 
