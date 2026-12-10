@@ -1,10 +1,12 @@
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional,  Tuple, Callable
 
 from fastapi import HTTPException, Depends, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
+from sqlalchemy import delete
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm.session import Session
 from starlette.status import HTTP_401_UNAUTHORIZED, HTTP_403_FORBIDDEN
@@ -15,9 +17,9 @@ from ..database import get_db
 from ..models import Schema, Entity
 from ..schemas.auth import RequirePermission
 from .backends import get
-from .crud import get_user, has_permission
+from .crud import has_permission
 from .enum import PermissionType
-from .models import User, Group
+from .models import AuthSession, User, Group
 
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=s.token_url, auto_error=True)
@@ -32,15 +34,21 @@ def authenticate_user(db: Session, username: str, password: str) -> Optional[Use
             return user
 
 
-def create_access_token(data: dict, expires_delta: timedelta) -> Tuple[str, datetime]:
-    to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + expires_delta
-    to_encode.update({'exp': expire})
-    return jwt.encode(to_encode, key=s.secret, algorithm=s.pwd_hash_alg), expire
+def create_access_token(db: Session, user: User, expires_delta: timedelta,
+                        id_token: Optional[str] = None) -> Tuple[str, datetime]:
+    now = datetime.now(timezone.utc)
+    expire = now + expires_delta
+    db.execute(delete(AuthSession).where(AuthSession.expires_at < now))
+    session = AuthSession(id=secrets.token_urlsafe(32), user_id=user.id, created_at=now,
+                          expires_at=expire, id_token=id_token)
+    db.add(session)
+    db.commit()
+    payload = {'sub': user.username, 'jti': session.id, 'exp': expire}
+    return jwt.encode(payload, key=s.secret, algorithm=s.pwd_hash_alg), expire
 
 
-async def authenticated_user(token: str = Depends(oauth2_scheme),
-                             db: Session = Depends(get_db)) -> User:
+async def current_session(token: str = Depends(oauth2_scheme),
+                          db: Session = Depends(get_db)) -> AuthSession:
     credentials_exception = HTTPException(
         status_code=HTTP_401_UNAUTHORIZED,
         detail='Could not validate credentials',
@@ -48,15 +56,24 @@ async def authenticated_user(token: str = Depends(oauth2_scheme),
     )
     try:
         payload = jwt.decode(token, s.secret, algorithms=[s.pwd_hash_alg])
-        username = payload.get('sub')
-        if username is None:
-            raise credentials_exception
     except JWTError:
         raise credentials_exception
-    user = get_user(db=db, username=username)
-    if user is None:
+    # tokens from before server-side sessions have no jti and are no longer accepted
+    session = db.get(AuthSession, payload.get('jti') or '')
+    if (session is None or session.revoked_at is not None
+            or session.expires_at <= datetime.now(timezone.utc)
+            or not session.user.is_active):
         raise credentials_exception
-    return user
+    return session
+
+
+async def authenticated_user(session: AuthSession = Depends(current_session)) -> User:
+    return session.user
+
+
+def revoke_session(db: Session, session: AuthSession) -> None:
+    session.revoked_at = datetime.now(timezone.utc)
+    db.commit()
 
 
 def authorized_user(required_permission: RequirePermission) -> Callable:

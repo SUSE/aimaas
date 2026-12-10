@@ -56,4 +56,7 @@ def create_app(session: Optional[Session] = None) -> FastAPI:
             load_dynamic_routes(db=db, app=app)
 
     app.include_router(router)
+    if settings.oidc_enabled:
+        from .auth import oidc
+        oidc.setup(app)
     return app

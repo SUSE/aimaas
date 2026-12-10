@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, ForeignKey, Boolean, Enum, text
+from sqlalchemy import Column, Integer, String, ForeignKey, Boolean, Enum, text, DateTime, Text
 from sqlalchemy.event import listens_for
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql.schema import UniqueConstraint
@@ -32,11 +32,33 @@ class User(Base):
     firstname = Column(String(128), nullable=True)
     lastname = Column(String(128), nullable=True)
     is_active = Column(Boolean, default=True)
+    # OIDC subject this account is bound to. With SUSEID it's the username, so it changes on renames
+    oidc_sub = Column(String(255), unique=True, nullable=True)
+    # survives renames at SUSEID, so it's used to find the account again after `sub` changed
+    oidc_community_uid = Column(String(255), unique=True, nullable=True)
 
     groups = relationship('UserGroup', back_populates="user", cascade="delete")
+    sessions = relationship('AuthSession', back_populates="user", cascade="delete",
+                            passive_deletes=True)
 
     def __str__(self):
         return self.username
+
+
+class AuthSession(Base):
+    """One per issued access token, so tokens can be revoked on logout"""
+    __tablename__ = 'auth_sessions'
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete="CASCADE"), nullable=False,
+                     index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    # kept for RP-initiated logout at the OIDC provider
+    id_token = Column(Text, nullable=True)
+
+    user = relationship('User', back_populates="sessions")
 
 
 class Permission(Base):

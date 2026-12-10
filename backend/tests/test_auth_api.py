@@ -201,13 +201,15 @@ class TestRouteUser(CreateMixin):
         assert response.status_code == 200
         assert {group.name} == {g["name"] for g in response.json()}
 
-    def test_create_user(self, dbsession, client: TestClient):
+    def test_create_user(self, dbsession, authorized_client: TestClient):
         data = {"username": "new-user", "email": "new@example.com", "password": "password"}
-        response = client.post("/users", json=data)
+        response = authorized_client.post("/users", json=data)
         assert response.status_code == 200
 
         _override_settings()
         assert authenticate_user(dbsession, data["username"], data["password"]) is not None
+
+        assert authorized_client.post("/users", json=data).status_code == 409
 
     def test_deactivate_user(self, dbsession: Session, authorized_client: TestClient):
         user = self._create_user(dbsession)
@@ -374,6 +376,7 @@ class TestRoutesRequiringAuth(CreateMixin):
         ('delete', '/groups/1'),
         ('patch', '/groups/1/members'),
         ('delete', '/groups/1/members'),
+        ('post', '/users'),
         ('patch', '/users/tester'),
         ('delete', '/users/tester'),
         ('post', '/permissions'),

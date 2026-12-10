@@ -2,7 +2,7 @@ from datetime import timedelta, timezone
 from typing import Optional, Union, List
 
 from fastapi_pagination import Params
-from pydantic import BaseSettings
+from pydantic import BaseSettings, validator
 
 
 class LdapAttributeMap(BaseSettings):
@@ -42,6 +42,33 @@ class HelpSettings(BaseSettings):
         env_prefix = 'HELP_'
 
 
+class OidcSettings(BaseSettings):
+    client_id: str = ""
+    client_secret: str = ""
+    server_metadata_url: str = \
+        "https://id.suse.com/application/o/aimaas/.well-known/openid-configuration"
+    scopes: str = "openid email profile communityUid"
+    # Username of aimaas accounts, kept in sync on every login. Accounts are bound to `sub`.
+    username_claim: str = "preferred_username"
+    # Override when behind a proxy that hides scheme/prefix, e.g. https://host/api/oidc/callback
+    redirect_uri: Optional[str] = None
+    # Where to send the browser after login. Empty: same origin as the API.
+    frontend_url: str = ""
+    # Where the IdP sends the browser after logout. Default: root of the frontend.
+    post_logout_redirect_uri: Optional[str] = None
+    cookie_secure: bool = True
+    display_name: str = "SUSEID"
+    timeout: int = 10
+
+    class Config:
+        env_file = '.env'
+        env_prefix = 'OIDC_'
+
+
+AUTH_BACKENDS = ("local", "ldap", "oidc")
+BACKEND_ALIASES = {"suseid": "oidc"}
+
+
 class Settings(BaseSettings):
     pg_user: str
     pg_password: str
@@ -53,6 +80,7 @@ class Settings(BaseSettings):
     default_page_size: int = 10
     timezone_offset: Union[str, int] = "utc"
 
+    # Comma-separated, tried in this order for password logins: local, ldap, oidc (alias: suseid)
     auth_backends: str = "local"
     secret: str = "this is an insecure dummy. replace it in production!"
     token_url = "/login"
@@ -61,9 +89,20 @@ class Settings(BaseSettings):
 
     ldap: LdapSettings = LdapSettings()
     help: HelpSettings = HelpSettings()
+    oidc: OidcSettings = OidcSettings()
 
     class Config:
         env_file = '.env'
+
+    @validator("auth_backends")
+    def _known_backends(cls, value: str) -> str:  # pylint: disable=no-self-argument
+        names = [b.strip().lower() for b in value.split(",") if b.strip()]
+        names = list(dict.fromkeys(BACKEND_ALIASES.get(b, b) for b in names))
+        unknown = [b for b in names if b not in AUTH_BACKENDS]
+        if unknown or not names:
+            raise ValueError(f"AUTH_BACKENDS must list one or more of {', '.join(AUTH_BACKENDS)} "
+                             f"(got {value!r})")
+        return ",".join(names)
 
     @property
     def timezone(self) -> timezone:
@@ -76,7 +115,15 @@ class Settings(BaseSettings):
 
     @property
     def backends(self) -> List[str]:
-        return self.auth_backends.split(",")
+        return [b.strip() for b in self.auth_backends.split(",") if b.strip()]
+
+    @property
+    def oidc_enabled(self) -> bool:
+        return "oidc" in self.backends
+
+    @property
+    def password_login_enabled(self) -> bool:
+        return any(b != "oidc" for b in self.backends)
 
 
 settings = Settings()
