@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session, subqueryload
 
+from .auth import oidc
 from .config import settings
 from .database import SessionLocal
 from .enum import FilterEnum
@@ -57,6 +58,5 @@ def create_app(session: Optional[Session] = None) -> FastAPI:
 
     app.include_router(router)
     if settings.oidc_enabled:
-        from .auth import oidc
         oidc.setup(app)
     return app

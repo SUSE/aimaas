@@ -16,8 +16,9 @@ depends_on = None
 
 
 def upgrade():
+    op.add_column('users', sa.Column('oidc_issuer', sa.String(255), nullable=True))
     op.add_column('users', sa.Column('oidc_sub', sa.String(255), nullable=True))
-    op.create_unique_constraint('users_oidc_sub_key', 'users', ['oidc_sub'])
+    op.create_unique_constraint('users_oidc_identity_key', 'users', ['oidc_issuer', 'oidc_sub'])
     op.add_column('users', sa.Column('oidc_community_uid', sa.String(255), nullable=True))
     op.create_unique_constraint('users_oidc_community_uid_key', 'users', ['oidc_community_uid'])
     op.create_table(
@@ -36,5 +37,6 @@ def downgrade():
     op.drop_table('auth_sessions')
     op.drop_constraint('users_oidc_community_uid_key', 'users', type_='unique')
     op.drop_column('users', 'oidc_community_uid')
-    op.drop_constraint('users_oidc_sub_key', 'users', type_='unique')
+    op.drop_constraint('users_oidc_identity_key', 'users', type_='unique')
     op.drop_column('users', 'oidc_sub')
+    op.drop_column('users', 'oidc_issuer')

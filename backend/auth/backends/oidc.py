@@ -1,5 +1,9 @@
 """
-Map OIDC (SUSEID) claims to aimaas users.
+Map OIDC claims to aimaas users.
+
+Accounts are bound to ``iss`` and ``sub`` (``sub`` is only unique per issuer). With the generic
+``oidc`` backend, that pair identifies the account; username and email follow the claims. The rest
+of this text is about ``suseid``.
 
 SUSEID uses the username as ``sub``, so ``sub`` changes when someone is renamed there. Accounts
 therefore remember both ``sub`` and ``communityUid`` (which survives renames) and are found again via
@@ -46,6 +50,8 @@ class Backend(AbstractBackend):
     @staticmethod
     def _other_person(user: User, claims: dict) -> bool:
         """Whether the account bound to this `sub` belongs to someone else (recycled username)."""
+        if not settings.suseid:
+            return False  # generic providers don't reuse or change `sub`
         stored, claimed = user.oidc_community_uid, claims.get('communityUid')
         if stored and claimed:
             return stored != claimed
@@ -64,13 +70,13 @@ class Backend(AbstractBackend):
         return bool(user.password)
 
     def find_user(self, claims: dict) -> Optional[User]:
-        user = self._first(User.oidc_sub == claims['sub'])
+        user = self._first(User.oidc_issuer == claims['iss'], User.oidc_sub == claims['sub'])
         if user is not None and self._other_person(user, claims):
             # the username was given to someone else at the IdP
             LOGGER.warning("OIDC subject %s now belongs to communityUid %s; unbinding %r (%s)",
                            claims['sub'], claims.get('communityUid'), user.username,
                            user.oidc_community_uid)
-            user.oidc_sub = None
+            user.oidc_issuer = user.oidc_sub = None
             self.db.commit()
             user = None
         if user is not None:
@@ -119,10 +125,10 @@ class Backend(AbstractBackend):
         return user
 
     def update_user(self, user: User, claims: dict) -> User:
-        if user.oidc_sub != claims['sub']:
-            LOGGER.info("Binding %r to OIDC subject %s (was %s)",
-                        user.username, claims['sub'], user.oidc_sub)
-            user.oidc_sub = claims['sub']
+        if (user.oidc_issuer, user.oidc_sub) != (claims['iss'], claims['sub']):
+            LOGGER.info("Binding %r to OIDC subject %s of %s (was %s of %s)", user.username,
+                        claims['sub'], claims['iss'], user.oidc_sub, user.oidc_issuer)
+            user.oidc_issuer, user.oidc_sub = claims['iss'], claims['sub']
 
         community_uid = claims.get('communityUid')
         if community_uid and user.oidc_community_uid != community_uid:
@@ -171,7 +177,7 @@ class Backend(AbstractBackend):
             password=None,
         )
         user = create_user(db=self.db, data=data)
-        user.oidc_sub = claims['sub']
+        user.oidc_issuer, user.oidc_sub = claims['iss'], claims['sub']
         user.oidc_community_uid = claims.get('communityUid') or None
         self.db.commit()
         return user
@@ -179,15 +185,21 @@ class Backend(AbstractBackend):
     @staticmethod
     def verify_claims(claims: dict) -> None:
         name = settings.oidc.display_name
-        if not claims.get('sub') or not claims.get('email'):
-            raise OIDCLoginError(f'{name} did not provide the required claims (sub, email).')
+        if not claims.get('iss') or not claims.get('sub') or not claims.get('email'):
+            raise OIDCLoginError(f'{name} did not provide the required claims (iss, sub, email).')
         if not claims.get(settings.oidc.username_claim):
+            # e.g. Google has no preferred_username; OIDC_USERNAME_CLAIM=email works everywhere
+            LOGGER.warning("OIDC claim %r missing, check OIDC_USERNAME_CLAIM",
+                           settings.oidc.username_claim)
             raise OIDCLoginError(
                 f'{name} did not provide the username claim "{settings.oidc.username_claim}".'
             )
 
     def authenticate_claims(self, claims: dict) -> User:
         self.verify_claims(claims)
+        if not settings.suseid:
+            # communityUid is SUSE specific; anyone else's providers must not steer account matching
+            claims = {k: v for k, v in claims.items() if k != 'communityUid'}
         for attempt in range(2):
             try:
                 user = self.find_user(claims)

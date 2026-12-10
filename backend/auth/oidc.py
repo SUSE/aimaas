@@ -59,6 +59,8 @@ def get_client():
 def setup(app) -> None:
     if not settings.oidc.client_id or not settings.oidc.client_secret:
         raise ValueError("OIDC auth backend enabled, but OIDC_CLIENT_ID/OIDC_CLIENT_SECRET unset")
+    if not settings.oidc.server_metadata_url:
+        raise ValueError("OIDC auth backend enabled, but OIDC_SERVER_METADATA_URL unset")
     app.add_middleware(SessionMiddleware, secret_key=settings.secret,
                        session_cookie=SESSION_COOKIE, max_age=15 * 60, same_site="lax",
                        https_only=settings.oidc.cookie_secure)
@@ -103,6 +105,7 @@ async def _fetch_claims(request: Request) -> Tuple[dict, str]:
     claims = dict(token.get("userinfo") or {})
     if not claims:
         raise OIDCLoginError(f"{settings.oidc.display_name} did not return an ID token.")
+    issuer = claims.get("iss")  # validated against the metadata, unlike anything in userinfo
     try:
         userinfo = dict(await client.userinfo(token=token))
     except (httpx.HTTPError, AuthlibBaseError) as error:
@@ -111,7 +114,7 @@ async def _fetch_claims(request: Request) -> Tuple[dict, str]:
         return claims, token["id_token"]
     if userinfo.get("sub") != claims.get("sub"):
         raise OIDCLoginError(f"{settings.oidc.display_name} returned inconsistent user data.")
-    claims.update(userinfo)
+    claims.update(userinfo, iss=issuer)
     return claims, token["id_token"]
 
 

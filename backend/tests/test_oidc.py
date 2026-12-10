@@ -28,7 +28,7 @@ from ..auth import oidc
 from ..auth.backends import ldap as ldap_backend
 from ..auth.backends.oidc import Backend, OIDCLoginError
 from ..auth.models import AuthSession, User
-from ..config import Settings, settings
+from ..config import OIDC_DEFAULTS, OidcSettings, Settings, settings
 from ..database import get_db
 from ..schemas.auth import UserCreateSchema
 from ..auth.crud import create_user
@@ -123,7 +123,9 @@ def idp():
 
 @pytest.fixture
 def oidc_settings(monkeypatch):
-    monkeypatch.setattr(settings, "auth_backends", "oidc,local")
+    monkeypatch.setattr(settings, "auth_backends", "suseid,local")
+    for key, value in OIDC_DEFAULTS["suseid"].items():
+        monkeypatch.setattr(settings.oidc, key, value)
     monkeypatch.setattr(settings.oidc, "client_id", CLIENT_ID)
     monkeypatch.setattr(settings.oidc, "client_secret", CLIENT_SECRET)
     monkeypatch.setattr(settings.oidc, "server_metadata_url",
@@ -138,10 +140,10 @@ def oidc_settings(monkeypatch):
 
 @pytest.fixture
 def make_client(dbsession, oidc_settings, idp, monkeypatch):
-    client = oidc.build_client(transport=httpx.MockTransport(idp.handler))
-    monkeypatch.setattr(oidc, "get_client", lambda: client)
-
     def _make():
+        # built here, so settings changed by later fixtures are picked up
+        client = oidc.build_client(transport=httpx.MockTransport(idp.handler))
+        monkeypatch.setattr(oidc, "get_client", lambda: client)
         app = create_app(session=dbsession)
         app.dependency_overrides[get_db] = lambda: dbsession
         return TestClient(app, base_url="https://testserver")
@@ -372,6 +374,13 @@ class TestFlow:
         assert "inconsistent" in result["oidc_error"]
         assert count_users(dbsession) == users
 
+    def test_userinfo_cannot_change_issuer(self, oidc_client, idp, dbsession):
+        idp.userinfo_overrides = {"iss": "https://evil.example/"}
+        _, result = login(oidc_client, idp)
+        assert "oidc_token" in result
+        user = dbsession.execute(select(User).where(User.username == "alice")).scalar_one()
+        assert user.oidc_issuer == ISSUER
+
     def test_missing_email(self, oidc_client, idp, dbsession):
         idp.claims["email"] = ""
         users = count_users(dbsession)
@@ -425,8 +434,9 @@ class TestSetup:
         assert auth["oidc"] is False and auth["password"] is True
         assert auth["oidc_login_url"] is None
 
-    def test_oidc_only(self, oidc_client, monkeypatch):
-        monkeypatch.setattr(settings, "auth_backends", "oidc")
+    @pytest.mark.parametrize("backend", ["oidc", "suseid"])
+    def test_oidc_only(self, oidc_client, monkeypatch, backend):
+        monkeypatch.setattr(settings, "auth_backends", backend)
         assert oidc_client.get("/info").json()["auth"]["password"] is False
 
     def test_missing_credentials(self, dbsession, oidc_settings):
@@ -446,16 +456,86 @@ class TestSetup:
         assert settings.backends == expected
 
     @pytest.mark.parametrize("value, expected", [
-        ("local", "local"), ("LDAP, Local", "ldap,local"), ("suseid,local", "oidc,local"),
-        ("oidc,suseid", "oidc"),
+        ("local", "local"), ("LDAP, Local", "ldap,local"), ("suseid,local", "suseid,local"),
+        ("oidc,oidc", "oidc"),
     ])
     def test_auth_backends_setting(self, value, expected):
         assert Settings(auth_backends=value).auth_backends == expected
 
-    @pytest.mark.parametrize("value", ["", " , ", "ldap,saml", "abstract", "oidc.backends"])
+    @pytest.mark.parametrize("value", ["", " , ", "ldap,saml", "abstract", "oidc.backends",
+                                       "oidc,suseid"])
     def test_unknown_auth_backend(self, value):
         with pytest.raises(ValidationError, match="AUTH_BACKENDS"):
             Settings(auth_backends=value)
+
+
+class TestGenericOIDC:
+    """`oidc`: any provider, `sub` is trusted, nothing SUSE specific"""
+
+    def test_defaults(self):
+        generic = Settings(auth_backends="oidc,local").oidc
+        suseid = Settings(auth_backends="suseid").oidc
+        assert (generic.scopes, generic.display_name, generic.server_metadata_url) == \
+               ("openid email profile", "SSO", "")
+        assert (suseid.scopes, suseid.display_name) == \
+               ("openid email profile communityUid", "SUSEID")
+        assert suseid.server_metadata_url.startswith("https://id.suse.com/")
+        assert Settings(auth_backends="suseid").suseid and not Settings(auth_backends="oidc").suseid
+
+    def test_explicit_values_win(self, monkeypatch):
+        monkeypatch.setenv("OIDC_DISPLAY_NAME", "Corp")
+        assert Settings(auth_backends="oidc", oidc=OidcSettings()).oidc.display_name == "Corp"
+
+    def test_metadata_url_is_required(self, dbsession, monkeypatch, oidc_settings):
+        monkeypatch.setattr(settings, "auth_backends", "oidc")
+        oidc_settings.server_metadata_url = ""
+        with pytest.raises(ValueError, match="OIDC_SERVER_METADATA_URL"):
+            create_app(session=dbsession)
+
+    @pytest.fixture
+    def generic(self, monkeypatch, oidc_settings):
+        monkeypatch.setattr(settings, "auth_backends", "oidc,local")
+        for key, value in OIDC_DEFAULTS["oidc"].items():
+            monkeypatch.setattr(oidc_settings, key, value)
+        return oidc_settings
+
+    def authenticate(self, db, **overrides):
+        claims = {k: v for k, v in {**CLAIMS, **overrides}.items() if v is not None}
+        return Backend(db=db).authenticate_claims(claims)
+
+    def test_login_flow(self, generic, make_client, idp, dbsession):
+        client = make_client()
+        location = start_login(client).headers["location"]
+        assert parse_qs(urlsplit(location).query)["scope"] == ["openid email profile"]
+        assert client.get("/info").json()["auth"]["oidc_name"] == "SSO"
+        code, state = idp.authorize(location)
+        _, result = parse_result(callback(client, code=code, state=state))
+        assert result["username"] == "alice"
+
+    def test_same_sub_from_other_issuer_is_someone_else(self, generic, dbsession):
+        user = self.authenticate(dbsession)
+        with pytest.raises(OIDCLoginError, match="email address is already used"):
+            self.authenticate(dbsession, iss="https://other.example/")
+        other = self.authenticate(dbsession, iss="https://other.example/",
+                                  email="bob@example.com", preferred_username="bob")
+        assert other.id != user.id
+        assert (other.oidc_issuer, other.oidc_sub) == ("https://other.example/", user.oidc_sub)
+
+    def test_sub_is_enough_even_if_email_changes(self, generic, dbsession):
+        user = self.authenticate(dbsession)
+        again = self.authenticate(dbsession, email="alice@new.example.com", communityUid=None)
+        assert again.id == user.id and again.email == "alice@new.example.com"
+
+    def test_community_uid_is_ignored(self, generic, dbsession):
+        legacy = add_user(dbsession, "alice-c", "old@example.com")
+        user = self.authenticate(dbsession)
+        assert user.id != legacy.id
+        assert user.oidc_community_uid is None and legacy.oidc_sub is None
+
+    def test_unverified_email_still_does_not_link(self, generic, dbsession):
+        add_user(dbsession, "aanders", "alice@example.com")
+        with pytest.raises(OIDCLoginError, match="email address is already used"):
+            self.authenticate(dbsession)
 
 
 def bearer(token: str) -> dict:
@@ -571,7 +651,7 @@ class TestSessions:
         assert self.session_of(dbsession, token).user.username == "alice.anders"
 
 
-CLAIMS = {"sub": "a1b2c3", "email": "alice@example.com", "communityUid": "alice-c",
+CLAIMS = {"iss": ISSUER, "sub": "a1b2c3", "email": "alice@example.com", "communityUid": "alice-c",
           "preferred_username": "alice", "nickname": "alice-nick"}
 
 
@@ -763,15 +843,21 @@ class TestClaimsMapping:
         with pytest.raises(OIDCLoginError, match="preferred_username"):
             self.authenticate(dbsession, preferred_username=None)
 
-    def test_missing_sub(self, dbsession):
+    @pytest.mark.parametrize("claim", ["iss", "sub"])
+    def test_missing_identity(self, dbsession, claim):
         with pytest.raises(OIDCLoginError, match="required claims"):
-            self.authenticate(dbsession, sub=None)
+            self.authenticate(dbsession, **{claim: None})
+
+    def test_moved_suseid_application_keeps_accounts(self, dbsession):
+        user = self.authenticate(dbsession)
+        moved = self.authenticate(dbsession, iss="https://id.suse.com/application/o/new/")
+        assert moved.id == user.id and moved.oidc_issuer == "https://id.suse.com/application/o/new/"
 
     def test_concurrent_first_login(self, dbsession, monkeypatch):
         def racing_create(backend, claims):
             # the other request wins the race
             user = add_user(dbsession, claims["preferred_username"], claims["email"])
-            user.oidc_sub = claims["sub"]
+            user.oidc_issuer, user.oidc_sub = claims["iss"], claims["sub"]
             dbsession.commit()
             raise IntegrityError("insert", {}, Exception("duplicate key"))
         monkeypatch.setattr(Backend, "create_user", racing_create)
@@ -789,8 +875,8 @@ class TestUsernameAsSubject:
         pass
 
     def authenticate(self, db, username, email, community_uid="alice-c"):
-        claims = {"sub": username, "preferred_username": username, "nickname": username,
-                  "email": email, "communityUid": community_uid}
+        claims = {"iss": ISSUER, "sub": username, "preferred_username": username,
+                  "nickname": username, "email": email, "communityUid": community_uid}
         return Backend(db=db).authenticate_claims({k: v for k, v in claims.items() if v})
 
     def test_rename(self, dbsession):

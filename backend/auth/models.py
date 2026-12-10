@@ -32,14 +32,18 @@ class User(Base):
     firstname = Column(String(128), nullable=True)
     lastname = Column(String(128), nullable=True)
     is_active = Column(Boolean, default=True)
-    # OIDC subject this account is bound to. With SUSEID it's the username, so it changes on renames
-    oidc_sub = Column(String(255), unique=True, nullable=True)
+    # OIDC identity this account is bound to; `sub` is only unique per issuer.
+    # With SUSEID `sub` is the username, so it changes on renames
+    oidc_issuer = Column(String(255), nullable=True)
+    oidc_sub = Column(String(255), nullable=True)
     # survives renames at SUSEID, so it's used to find the account again after `sub` changed
     oidc_community_uid = Column(String(255), unique=True, nullable=True)
 
     groups = relationship('UserGroup', back_populates="user", cascade="delete")
     sessions = relationship('AuthSession', back_populates="user", cascade="delete",
                             passive_deletes=True)
+
+    __table_args__ = (UniqueConstraint('oidc_issuer', 'oidc_sub', name='users_oidc_identity_key'),)
 
     def __str__(self):
         return self.username

@@ -11,7 +11,8 @@ def get() -> List[AbstractBackend]:
     base_import_path = ".".join(Path(__file__).parts[-4:-1])
 
     for backend in settings.backends:
-        module = import_module(f"{base_import_path}.{backend}")
+        # suseid only differs in configuration and claim handling, see config.OIDC_DEFAULTS
+        module = import_module(f"{base_import_path}.{'oidc' if backend == 'suseid' else backend}")
         be = getattr(module, "Backend", None)
         if not be:
             raise ValueError(f"No such authentication backend: {backend}.Backend")
