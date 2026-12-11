@@ -84,6 +84,38 @@ This will run the frontend on `localhost:8080`.
 backend development server is listening somewhere else, make sure to adjust the proxy target in 
 [vite.config.js](frontend/vite.config.js)!
 
+### Authentication
+
+`AUTH_BACKENDS` is a comma-separated list of login methods:
+
+| Backend | Login |
+|---|---|
+| `local` (default) | username and password stored in aimaas |
+| `ldap` | username and password checked against LDAP (`LDAP_*`, see [config.py](backend/config.py)) |
+| `oidc` | "Log in with SSO" button for any OpenID Connect provider |
+| `suseid` | "Log in with SUSEID" button |
+
+For example `AUTH_BACKENDS=suseid,local` allows SUSEID logins plus passwords for local accounts such
+as admins. Password logins try the backends in the given order. Use either `oidc` or `suseid`, not
+both. Before removing `local`, make sure at least one SSO user has admin permissions.
+
+### Login via OpenID Connect
+
+`oidc` and `suseid` use the same settings:
+
+| Variable | Default | |
+|---|---|---|
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | – | required |
+| `OIDC_SERVER_METADATA_URL` | SUSEID for `suseid` | required for `oidc` |
+| `OIDC_SCOPES` | `openid email profile`, plus `communityUid` for `suseid` | |
+| `OIDC_DISPLAY_NAME` | `SSO` / `SUSEID` | label of the login button |
+| `OIDC_USERNAME_CLAIM` | `preferred_username` | aimaas username, updated on every login. Use `email` if the provider has no `preferred_username` (e.g. Google) |
+| `OIDC_REDIRECT_URI` | derived from the request | set it behind a proxy, e.g. `https://example.com/api/oidc/callback` |
+| `OIDC_FRONTEND_URL` | same origin | where the browser goes after login |
+| `OIDC_POST_LOGOUT_REDIRECT_URI` | root of the frontend | where the provider sends the browser after logout |
+| `OIDC_IDP_LOGOUT` | `true` / `false` | on logout, also end the session at the provider (the browser goes there and comes back to the same page). Off for `suseid` until its logout flow sends the browser back: SUSEID (Authentik 2025.12) ignores `OIDC_POST_LOGOUT_REDIRECT_URI` and would leave users on its logout page |
+| `OIDC_COOKIE_SECURE` | `true` | set to `false` for plain-HTTP development |
+
 ## Building production images
 
 In order to build a production-ready container images you can simply run:

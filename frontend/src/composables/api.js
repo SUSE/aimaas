@@ -1,5 +1,9 @@
 import { alertStore } from "../composables/alert";
 
+const OIDC_PENDING_KEY = "aimaasOidcPending";
+// page to return to after the IdP logout, which always comes back to the frontend root
+const LOGOUT_RETURN_KEY = "aimaasLogoutReturn";
+
 class API {
   constructor() {
     this.base = "/api";
@@ -64,8 +68,8 @@ class API {
     }
 
     if (response.status === 401 && this.token) {
-      // Token has expired. Automatic log out.
-      await this.logout();
+      // Token has expired or was revoked
+      this._clearSession();
     }
 
     let detail;
@@ -324,18 +328,89 @@ class API {
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
     });
     if (response !== null) {
-      this.loggedIn = username;
+      this.loggedIn = response.username;
       this.token = response.access_token;
       this.expires = response.expiration_date;
-      this.alerts.push("success", `Welcome back, ${username}.`);
+      this.alerts.push("success", `Welcome back, ${response.username}.`);
     }
     return response;
   }
 
-  async logout() {
+  loginWithOidc(loginUrl) {
+    // only this tab may accept the result, see consumeOidcRedirect
+    window.sessionStorage.setItem(OIDC_PENDING_KEY, "1");
+    const next = window.location.pathname + window.location.search;
+    window.location.assign(`${this.base}${loginUrl}?next=${encodeURIComponent(next)}`);
+  }
+
+  // The backend sends the browser back with the outcome of an OIDC login in the URL fragment
+  consumeOidcRedirect() {
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    if (!params.has("oidc_token") && !params.has("oidc_error")) {
+      return;
+    }
+    // keep the token out of the address bar and browser history
+    window.history.replaceState(
+      window.history.state, "", window.location.pathname + window.location.search
+    );
+    if (!window.sessionStorage.getItem(OIDC_PENDING_KEY)) {
+      // not started here, e.g. a crafted link trying to log us into someone else's account
+      console.warn("Ignoring OIDC login result that this tab did not ask for");
+      return;
+    }
+    window.sessionStorage.removeItem(OIDC_PENDING_KEY);
+    if (params.has("oidc_error")) {
+      this.alerts.push("danger", params.get("oidc_error"));
+      return;
+    }
+    this.token = params.get("oidc_token");
+    this.loggedIn = params.get("username");
+    this.expires = params.get("expires");
+    this.alerts.push("success", `Welcome, ${this.loggedIn}.`);
+  }
+
+  _clearSession() {
     this.token = null;
     this.loggedIn = null;
     this.expires = null;
+  }
+
+  async logout() {
+    let logoutUrl = null;
+    if (this.token) {
+      try {
+        // plain fetch: a 401 here just means the session is already gone
+        const response = await fetch(`${this.base}/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${this.token}` },
+        });
+        if (response.ok) {
+          logoutUrl = (await response.json()).logout_url;
+        }
+      } catch (error) {
+        console.error("Logout request failed", error);
+      }
+    }
+    this._clearSession();
+    if (logoutUrl) {
+      window.sessionStorage.setItem(
+        LOGOUT_RETURN_KEY, window.location.pathname + window.location.search
+      );
+      window.location.assign(logoutUrl);
+    } else {
+      this.alerts.push("success", "You are logged out.");
+    }
+  }
+
+  // Back from the IdP logout: show the page the user logged out on
+  restoreAfterLogout() {
+    const path = window.sessionStorage.getItem(LOGOUT_RETURN_KEY);
+    window.sessionStorage.removeItem(LOGOUT_RETURN_KEY);
+    // "//host" would be another origin, which replaceState refuses with an exception
+    if (path?.startsWith("/") && !path.startsWith("//") && window.location.pathname === "/") {
+      window.history.replaceState(window.history.state, "", path);
+      this.alerts.push("success", "You are logged out.");
+    }
   }
 
   async getUsers() {

@@ -4,6 +4,7 @@ from typing import Optional, List, Union
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from fastapi_pagination import Params, Page
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings, VERSION
@@ -13,14 +14,15 @@ from .enum import FilterEnum
 from .models import Schema, AttrType
 from .dynamic_routes import create_dynamic_router
 from .auth import authenticate_user, authenticated_user, authorized_user, create_access_token,\
-    crud as auth_crud
+    current_session, revoke_session, oidc, crud as auth_crud
 from .auth.enum import PermissionType, RecipientType, PermissionTargetType
-from .auth.models import User, Group
+from .auth.models import AuthSession, User, Group
 from .schemas.auth import (
     GroupSchema, RequirePermission, PermissionSchema,
     UserSchema,
     UserCreateSchema,
     BaseGroupSchema,
+    LogoutSchema,
     Token
 )
 from .schemas.info import InfoModel, FilterModel
@@ -45,7 +47,14 @@ def get_info():
                     for f in FilterEnum],
         "filters_per_type": {atype.name: [filter.value.name for filter in atype.value.filters]
                              for atype in AttrType},
-        "help": settings.help
+        "help": settings.help,
+        "auth": {
+            "password": settings.password_login_enabled,
+            "oidc": settings.oidc_enabled,
+            "oidc_name": settings.oidc.display_name,
+            # relative to the API base
+            "oidc_login_url": "/oidc/login" if settings.oidc_enabled else None,
+        },
     }
 
 
@@ -391,8 +400,13 @@ def delete_group(group_id: int, db: Session = Depends(get_db),
 
 
 @router.post('/users', response_model=UserSchema, tags=["Auth"])
-def create_user(user: UserCreateSchema, db: Session = Depends(get_db)):
-    return auth_crud.create_user(db=db, data=user)
+def create_user(user: UserCreateSchema, db: Session = Depends(get_db),
+                auser: User = Depends(authorized_user(RequirePermission(permission=PermissionType.USER_MANAGEMENT)))):
+    try:
+        return auth_crud.create_user(db=db, data=user)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "Username or email already in use")
 
 
 @router.get('/users', response_model=List[UserSchema], tags=["Auth"], )
@@ -498,7 +512,20 @@ async def login(db: Session = Depends(get_db), form_data: OAuth2PasswordRequestF
             headers={'WWW-Authenticate': 'Bearer'},
         )
     access_token, expiration_date = create_access_token(
-        data={'sub': user.username}, expires_delta=timedelta(minutes=settings.token_exp_minutes)
+        db=db, user=user, expires_delta=timedelta(minutes=settings.token_exp_minutes)
     )
     return {'access_token': access_token, 'token_type': 'bearer',
-            'expiration_date': expiration_date}
+            'expiration_date': expiration_date, 'username': user.username}
+
+
+@router.post('/logout', response_model=LogoutSchema, tags=["Auth"])
+async def logout(request: Request, db: Session = Depends(get_db),
+                 session: AuthSession = Depends(current_session)):
+    """Revoke the current token. For OIDC logins, the browser should then visit `logout_url` to
+    end the session at the identity provider, too."""
+    id_token = session.id_token
+    revoke_session(db=db, session=session)
+    logout_url = None
+    if id_token and settings.oidc_enabled and settings.oidc.idp_logout:
+        logout_url = await oidc.end_session_url(request, id_token)
+    return {"logout_url": logout_url}

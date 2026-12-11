@@ -1,6 +1,9 @@
 alembic
+authlib>=1.9
 fastapi
 fastapi-pagination[sqlalchemy]<0.12
+httpx
+itsdangerous
 ldap3
 bcrypt==4.3.0
 passlib[bcrypt]==1.7.4
