@@ -56,6 +56,10 @@ class OidcSettings(BaseSettings):
     frontend_url: str = ""
     # Where the IdP sends the browser after logout. Default: root of the frontend.
     post_logout_redirect_uri: Optional[str] = None
+    # Also log out at the IdP: the browser goes there and comes back. Only enable it if the IdP
+    # really sends it back, otherwise users are stranded on its logout page. Default: see
+    # OIDC_DEFAULTS
+    idp_logout: Optional[bool] = None
     cookie_secure: bool = True
     display_name: str = ""
     timeout: int = 10
@@ -70,12 +74,15 @@ class OidcSettings(BaseSettings):
 AUTH_BACKENDS = ("local", "ldap", "oidc", "suseid")
 OIDC_BACKENDS = ("oidc", "suseid")
 OIDC_DEFAULTS = {
-    "oidc": {"scopes": "openid email profile", "display_name": "SSO"},
+    "oidc": {"scopes": "openid email profile", "display_name": "SSO", "idp_logout": True},
     "suseid": {
         "server_metadata_url":
             "https://id.suse.com/application/o/aimaas/.well-known/openid-configuration",
         "scopes": "openid email profile communityUid",
         "display_name": "SUSEID",
+        # SUSEID (Authentik 2025.12) ignores post_logout_redirect_uri; it needs an invalidation
+        # flow that ends the session and redirects back to aimaas, see README
+        "idp_logout": False,
     },
 }
 
@@ -124,7 +131,7 @@ class Settings(BaseSettings):
             return values
         oidc = values["oidc"].copy()
         for key, default in OIDC_DEFAULTS[backend].items():
-            if not getattr(oidc, key):
+            if getattr(oidc, key) in (None, ""):
                 setattr(oidc, key, default)
         values["oidc"] = oidc
         return values

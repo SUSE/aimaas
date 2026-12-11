@@ -526,6 +526,6 @@ async def logout(request: Request, db: Session = Depends(get_db),
     id_token = session.id_token
     revoke_session(db=db, session=session)
     logout_url = None
-    if id_token and settings.oidc_enabled:
+    if id_token and settings.oidc_enabled and settings.oidc.idp_logout:
         logout_url = await oidc.end_session_url(request, id_token)
     return {"logout_url": logout_url}

@@ -113,6 +113,7 @@ both. Before removing `local`, make sure at least one SSO user has admin permiss
 | `OIDC_REDIRECT_URI` | derived from the request | set it behind a proxy, e.g. `https://example.com/api/oidc/callback` |
 | `OIDC_FRONTEND_URL` | same origin | where the browser goes after login |
 | `OIDC_POST_LOGOUT_REDIRECT_URI` | root of the frontend | where the provider sends the browser after logout |
+| `OIDC_IDP_LOGOUT` | `true` / `false` | on logout, also end the session at the provider (the browser goes there and comes back to the same page). Off for `suseid` until its logout flow sends the browser back: SUSEID (Authentik 2025.12) ignores `OIDC_POST_LOGOUT_REDIRECT_URI` and would leave users on its logout page |
 | `OIDC_COOKIE_SECURE` | `true` | set to `false` for plain-HTTP development |
 
 ## Building production images

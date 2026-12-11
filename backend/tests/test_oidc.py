@@ -134,6 +134,7 @@ def oidc_settings(monkeypatch):
     monkeypatch.setattr(settings.oidc, "frontend_url", "")
     monkeypatch.setattr(settings.oidc, "username_claim", "preferred_username")
     monkeypatch.setattr(settings.oidc, "post_logout_redirect_uri", None)
+    monkeypatch.setattr(settings.oidc, "idp_logout", True)
     monkeypatch.setattr(settings.oidc, "cookie_secure", True)
     return settings.oidc
 
@@ -590,6 +591,22 @@ class TestSessions:
         setattr(oidc_settings, setting, value)
         url = oidc_client.post("/logout", headers=bearer(token)).json()["logout_url"]
         assert parse_qs(urlsplit(url).query)["post_logout_redirect_uri"] == [expected]
+
+    def test_idp_logout_disabled(self, oidc_client, idp, oidc_settings):
+        # e.g. SUSEID before its logout flow sends the browser back: just log out of aimaas
+        oidc_settings.idp_logout = False
+        token = login(oidc_client, idp)[1]["oidc_token"]
+        assert oidc_client.post("/logout", headers=bearer(token)).json() == {"logout_url": None}
+        assert oidc_client.get("/users", headers=bearer(token)).status_code == 401
+
+    @pytest.mark.parametrize("backends, env, expected", [
+        ("suseid", None, False), ("oidc", None, True), ("suseid", "true", True),
+        ("oidc", "false", False),
+    ])
+    def test_idp_logout_defaults(self, monkeypatch, backends, env, expected):
+        if env is not None:
+            monkeypatch.setenv("OIDC_IDP_LOGOUT", env)
+        assert Settings(auth_backends=backends, oidc=OidcSettings()).oidc.idp_logout is expected
 
     def test_idp_without_logout_support(self, oidc_client, idp):
         idp.end_session = False

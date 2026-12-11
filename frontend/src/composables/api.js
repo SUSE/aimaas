@@ -397,6 +397,8 @@ class API {
         LOGOUT_RETURN_KEY, window.location.pathname + window.location.search
       );
       window.location.assign(logoutUrl);
+    } else {
+      this.alerts.push("success", "You are logged out.");
     }
   }
 
@@ -407,6 +409,7 @@ class API {
     // "//host" would be another origin, which replaceState refuses with an exception
     if (path?.startsWith("/") && !path.startsWith("//") && window.location.pathname === "/") {
       window.history.replaceState(window.history.state, "", path);
+      this.alerts.push("success", "You are logged out.");
     }
   }
 
