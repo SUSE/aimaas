@@ -21,7 +21,7 @@
           Session expires at: <b>{{ expires }}</b>.
         </small>
         <div class="dropdown-divider"/>
-        <button class="dropdown-item" @click="logOut()">
+        <button class="dropdown-item" @click="this.$api.logout">
           <i class='eos-icons me-1'>logout</i>
           <span>Log out</span>
         </button>
@@ -91,9 +91,6 @@ export default {
     },
     logInOidc() {
       this.$api.loginWithOidc(this.auth.oidc_login_url);
-    },
-    logOut() {
-      this.$api.logout();
     }
   }
 }

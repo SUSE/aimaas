@@ -1,6 +1,8 @@
 import { alertStore } from "../composables/alert";
 
 const OIDC_PENDING_KEY = "aimaasOidcPending";
+// page to return to after the IdP logout, which always comes back to the frontend root
+const LOGOUT_RETURN_KEY = "aimaasLogoutReturn";
 
 class API {
   constructor() {
@@ -42,19 +44,6 @@ class API {
     } else {
       window.localStorage.removeItem(this.storageprefix + "Expires");
     }
-  }
-
-  // "oidc" if the current session came from an OIDC login, see logout()
-  set loginMethod(val) {
-    if (val) {
-      window.localStorage.setItem(this.storageprefix + "LoginMethod", val);
-    } else {
-      window.localStorage.removeItem(this.storageprefix + "LoginMethod");
-    }
-  }
-
-  get loginMethod() {
-    return window.localStorage.getItem(this.storageprefix + "LoginMethod");
   }
 
   get expires() {
@@ -340,7 +329,6 @@ class API {
     });
     if (response !== null) {
       this.loggedIn = response.username;
-      this.loginMethod = null;
       this.token = response.access_token;
       this.expires = response.expiration_date;
       this.alerts.push("success", `Welcome back, ${response.username}.`);
@@ -376,7 +364,6 @@ class API {
       return;
     }
     this.token = params.get("oidc_token");
-    this.loginMethod = "oidc";
     this.loggedIn = params.get("username");
     this.expires = params.get("expires");
     this.alerts.push("success", `Welcome, ${this.loggedIn}.`);
@@ -384,18 +371,11 @@ class API {
 
   _clearSession() {
     this.token = null;
-    this.loginMethod = null;
     this.loggedIn = null;
     this.expires = null;
   }
 
   async logout() {
-    // The IdP logout runs in a new tab, so the user stays here. It must be opened right away:
-    // browsers block windows opened after an await.
-    const idpTab = this.loginMethod === "oidc" ? window.open("", "_blank") : null;
-    if (idpTab) {
-      idpTab.opener = null;
-    }
     let logoutUrl = null;
     if (this.token) {
       try {
@@ -412,14 +392,21 @@ class API {
       }
     }
     this._clearSession();
-    if (!logoutUrl) {
-      idpTab?.close();
-    } else if (idpTab) {
-      idpTab.location.assign(logoutUrl);
-    } else {
-      // popup blocked (or a session from before this was tracked): ending the IdP session matters
-      // more than staying on the page
+    if (logoutUrl) {
+      window.sessionStorage.setItem(
+        LOGOUT_RETURN_KEY, window.location.pathname + window.location.search
+      );
       window.location.assign(logoutUrl);
+    }
+  }
+
+  // Back from the IdP logout: show the page the user logged out on
+  restoreAfterLogout() {
+    const path = window.sessionStorage.getItem(LOGOUT_RETURN_KEY);
+    window.sessionStorage.removeItem(LOGOUT_RETURN_KEY);
+    // "//host" would be another origin, which replaceState refuses with an exception
+    if (path?.startsWith("/") && !path.startsWith("//") && window.location.pathname === "/") {
+      window.history.replaceState(window.history.state, "", path);
     }
   }
 
