@@ -10,8 +10,8 @@ therefore remember both ``sub`` and ``communityUid`` (which survives renames) an
 either; username and email then follow whatever the IdP reports.
 
 LDAP-era accounts (named after the old UCS username, i.e. ``communityUid``) are linked on first
-login. Email addresses only link accounts if the IdP says they are verified (SUSEID never does), and
-then only unbound accounts without a local password.
+login. Email addresses never link accounts: SUSEID doesn't verify them, and after the switch from
+LDAP there is nothing left to link that way.
 """
 import logging
 from typing import List, Optional
@@ -21,7 +21,6 @@ from sqlalchemy.exc import DataError, IntegrityError
 
 from ...config import settings
 from ...schemas.auth import UserCreateSchema
-from ..crud import create_user
 from ..models import User
 from .abstract import AbstractBackend
 
@@ -92,8 +91,8 @@ class Backend(AbstractBackend):
     def find_legacy_user(self, claims: dict) -> Optional[User]:
         """
         Link an LDAP-era account: named after the UCS username, which SUSEID reports as
-        communityUid, or else with the same verified email address. Self-chosen claims like
-        preferred_username are deliberately not used.
+        communityUid. Self-chosen claims like preferred_username and the email address are
+        deliberately not used.
         """
         community_uid = claims.get('communityUid')
         if community_uid:
@@ -116,19 +115,13 @@ class Backend(AbstractBackend):
             if users:
                 return users[0]
 
-        user = self._first(func.lower(User.email) == claims['email'].lower())
-        if user is None:
-            return None
-        # Anyone can put any address into an unverified email claim. Accounts already bound to an
-        # OIDC identity are only found via sub/communityUid, never taken over by email.
-        if (claims.get('email_verified') is not True
-                or user.oidc_sub is not None or user.oidc_community_uid is not None
-                or self._has_local_password(user)):
+        if self._first(func.lower(User.email) == claims['email'].lower()) is not None:
+            # a new account can't get this address; whose account this is, an admin has to decide
             raise OIDCLoginError(
                 'Your email address is already used by another aimaas account. '
                 'Please contact an administrator.'
             )
-        return user
+        return None
 
     @staticmethod
     def _pick_case_variant(users: List[User], claims: dict) -> Optional[User]:
@@ -196,9 +189,10 @@ class Backend(AbstractBackend):
             lastname=claims.get('family_name'),
             password=None,
         )
-        user = create_user(db=self.db, data=data)
-        user.oidc_issuer, user.oidc_sub = claims['iss'], claims['sub']
-        user.oidc_community_uid = claims.get('communityUid') or None
+        # one commit: an account without its OIDC identity would block this person's next login
+        user = User(**data.dict(), oidc_issuer=claims['iss'], oidc_sub=claims['sub'],
+                    oidc_community_uid=claims.get('communityUid') or None)
+        self.db.add(user)
         self.db.commit()
         return user
 

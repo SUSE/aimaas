@@ -1,15 +1,16 @@
 import typing
+from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
 import sqlalchemy
-from sqlalchemy import select, literal, or_, and_
+from sqlalchemy import select, literal, or_, and_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..database import STATEMENTS
 from .. import exceptions
 from ..models import Schema, Entity
-from .models import User, Group, Permission, UserGroup
+from .models import AuthSession, User, Group, Permission, UserGroup
 from ..schemas.auth import BaseGroupSchema, PermissionSchema, GroupSchema, \
     UserCreateSchema, RequirePermission, PermissionWithIdSchema
 from .context import get_password_hash
@@ -95,6 +96,10 @@ def deactivate_user(db: Session, user_id: Optional[int] = None,
         return False
 
     user.is_active = False
+    # otherwise reactivating the user would revive tokens they had logged out of in the meantime
+    db.execute(update(AuthSession)
+               .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+               .values(revoked_at=datetime.now(timezone.utc)))
     db.commit()
     return True
 

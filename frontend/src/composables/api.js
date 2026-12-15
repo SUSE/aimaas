@@ -1,6 +1,9 @@
 import { alertStore } from "../composables/alert";
+import { randomUUID } from "../utils";
 
+// random ID of the OIDC login this tab started, see consumeOidcRedirect
 const OIDC_PENDING_KEY = "aimaasOidcPending";
+const LOGOUT_TIMEOUT_MS = 10000;
 // page to return to after the IdP logout, which always comes back to the frontend root
 const LOGOUT_RETURN_KEY = "aimaasLogoutReturn";
 
@@ -337,10 +340,14 @@ class API {
   }
 
   loginWithOidc(loginUrl) {
-    // only this tab may accept the result, see consumeOidcRedirect
-    window.sessionStorage.setItem(OIDC_PENDING_KEY, "1");
-    const next = window.location.pathname + window.location.search;
-    window.location.assign(`${this.base}${loginUrl}?next=${encodeURIComponent(next)}`);
+    // only this tab, and only this attempt, may accept the result, see consumeOidcRedirect
+    const attempt = randomUUID();
+    window.sessionStorage.setItem(OIDC_PENDING_KEY, attempt);
+    const query = new URLSearchParams({
+      next: window.location.pathname + window.location.search,
+      attempt: attempt,
+    });
+    window.location.assign(`${this.base}${loginUrl}?${query}`);
   }
 
   // The backend sends the browser back with the outcome of an OIDC login in the URL fragment
@@ -353,7 +360,8 @@ class API {
     window.history.replaceState(
       window.history.state, "", window.location.pathname + window.location.search
     );
-    if (!window.sessionStorage.getItem(OIDC_PENDING_KEY)) {
+    const attempt = window.sessionStorage.getItem(OIDC_PENDING_KEY);
+    if (!attempt) {
       // not started here, e.g. a crafted link trying to log us into someone else's account
       console.warn("Ignoring OIDC login result that this tab did not ask for");
       return;
@@ -361,6 +369,11 @@ class API {
     window.sessionStorage.removeItem(OIDC_PENDING_KEY);
     if (params.has("oidc_error")) {
       this.alerts.push("danger", params.get("oidc_error"));
+      return;
+    }
+    if (params.get("oidc_attempt") !== attempt) {
+      // e.g. a login abandoned at the IdP, then a crafted link with someone else's token
+      console.warn("Ignoring OIDC login result of another login attempt");
       return;
     }
     this.token = params.get("oidc_token");
@@ -376,14 +389,19 @@ class API {
   }
 
   async logout() {
+    const token = this.token;
+    this._clearSession();
     let logoutUrl = null;
-    if (this.token) {
+    let revoked = !token;
+    if (token) {
       try {
         // plain fetch: a 401 here just means the session is already gone
         const response = await fetch(`${this.base}/logout`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${this.token}` },
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS),
         });
+        revoked = response.ok || response.status === 401;
         if (response.ok) {
           logoutUrl = (await response.json()).logout_url;
         }
@@ -391,14 +409,19 @@ class API {
         console.error("Logout request failed", error);
       }
     }
-    this._clearSession();
     if (logoutUrl) {
       window.sessionStorage.setItem(
         LOGOUT_RETURN_KEY, window.location.pathname + window.location.search
       );
       window.location.assign(logoutUrl);
-    } else {
+    } else if (revoked) {
       this.alerts.push("success", "You are logged out.");
+    } else {
+      this.alerts.push(
+        "warning",
+        "You are logged out in this browser, but the server could not confirm it. Your session " +
+          "ends when it expires."
+      );
     }
   }
 

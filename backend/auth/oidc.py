@@ -5,6 +5,7 @@ The browser is redirected to the IdP and back to ``/oidc/callback``; afterwards 
 frontend with the regular aimaas access token in the URL fragment (never sent to any server).
 """
 import logging
+import re
 import secrets
 from datetime import timedelta
 from functools import lru_cache
@@ -75,20 +76,31 @@ def safe_next(value: Optional[str]) -> str:
     return value.split("#", 1)[0]
 
 
-def frontend_redirect(next_path: str, fragment: Dict[str, str]) -> RedirectResponse:
+def safe_attempt(value: Optional[str]) -> Optional[str]:
+    """The frontend's random ID of a login attempt, see consumeOidcRedirect in api.js"""
+    return value if value and re.fullmatch(r"[A-Za-z0-9_-]{16,64}", value) else None
+
+
+def frontend_redirect(next_path: str, fragment: Dict[str, str],
+                      attempt: Optional[str] = None) -> RedirectResponse:
     target = settings.oidc.frontend_url.rstrip("/") + next_path
+    if attempt:
+        fragment = {**fragment, "oidc_attempt": attempt}
     return RedirectResponse(f"{target}#{urlencode(fragment)}", status_code=302)
 
 
-def error_redirect(next_path: str, message: str) -> RedirectResponse:
-    return frontend_redirect(next_path, {"oidc_error": message})
+def error_redirect(next_path: str, message: str,
+                   attempt: Optional[str] = None) -> RedirectResponse:
+    return frontend_redirect(next_path, {"oidc_error": message}, attempt)
 
 
 @router.get("/login", summary="Start login via OIDC (browser redirect)")
-async def oidc_login(request: Request, next: Optional[str] = None):
+async def oidc_login(request: Request, next: Optional[str] = None,
+                     attempt: Optional[str] = None):
     next_path = safe_next(next)
+    attempt = safe_attempt(attempt)
     state = secrets.token_urlsafe(32)
-    request.session[PENDING_KEY] = {"state": state, "next": next_path}
+    request.session[PENDING_KEY] = {"state": state, "next": next_path, "attempt": attempt}
     redirect_uri = settings.oidc.redirect_uri or str(request.url_for("oidc_callback"))
     try:
         return await get_client().authorize_redirect(request, redirect_uri, state=state)
@@ -96,7 +108,7 @@ async def oidc_login(request: Request, next: Optional[str] = None):
         LOGGER.error("Cannot reach OIDC provider: %r", error)
         request.session.pop(PENDING_KEY, None)
         return error_redirect(next_path, f"{settings.oidc.display_name} is unavailable right now. "
-                                         f"Please try again later.")
+                                         f"Please try again later.", attempt)
 
 
 async def _fetch_claims(request: Request) -> Tuple[dict, str]:
@@ -122,32 +134,35 @@ async def _fetch_claims(request: Request) -> Tuple[dict, str]:
 async def oidc_callback(request: Request, db: Session = Depends(get_db)):
     state = request.query_params.get("state")
     pending = request.session.get(PENDING_KEY) or {}
-    next_path = "/"
+    next_path, attempt = "/", None
     if state and pending.get("state") == state:
         # a stray or forged callback must not discard the real pending login
-        next_path = request.session.pop(PENDING_KEY)["next"]
+        pending = request.session.pop(PENDING_KEY)
+        next_path, attempt = pending["next"], pending.get("attempt")
     name = settings.oidc.display_name
+
+    def failed(message: str) -> RedirectResponse:
+        return error_redirect(next_path, message, attempt)
 
     try:
         claims, id_token = await _fetch_claims(request)
         user = Backend(db=db).authenticate_claims(claims)
     except OIDCLoginError as error:
-        return error_redirect(next_path, str(error))
+        return failed(str(error))
     except MismatchingStateError:
-        return error_redirect(next_path, "Your login attempt expired or was started in another "
-                                         "browser. Please try again.")
+        return failed("Your login attempt expired or was started in another browser. "
+                      "Please try again.")
     except OAuthError as error:
         LOGGER.info("OIDC login failed: %s %s", error.error, error.description)
         if error.error == "access_denied":
-            return error_redirect(next_path, f"{name} denied the login.")
-        return error_redirect(next_path, f"Login via {name} failed.")
+            return failed(f"{name} denied the login.")
+        return failed(f"Login via {name} failed.")
     except (JoseError, AuthlibBaseError) as error:
         LOGGER.warning("Invalid ID token from OIDC provider: %r", error)
-        return error_redirect(next_path, f"Login via {name} failed: invalid ID token.")
+        return failed(f"Login via {name} failed: invalid ID token.")
     except httpx.HTTPError as error:
         LOGGER.error("Cannot reach OIDC provider: %r", error)
-        return error_redirect(next_path, f"{name} is unavailable right now. "
-                                         f"Please try again later.")
+        return failed(f"{name} is unavailable right now. Please try again later.")
 
     access_token, expiration_date = create_access_token(
         db=db, user=user, expires_delta=timedelta(minutes=settings.token_exp_minutes),
@@ -157,7 +172,7 @@ async def oidc_callback(request: Request, db: Session = Depends(get_db)):
         "oidc_token": access_token,
         "expires": expiration_date.isoformat(),
         "username": user.username,
-    })
+    }, attempt)
 
 
 def post_logout_redirect_uri(request: Request) -> str:

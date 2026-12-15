@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import create_app
-from ..auth import authenticate_user
+from ..auth import authenticate_user, create_access_token
 from ..auth import oidc
 from ..auth.backends import ldap as ldap_backend
 from ..auth.backends.oidc import Backend, OIDCLoginError
@@ -156,8 +156,11 @@ def oidc_client(make_client):
     return make_client()
 
 
-def start_login(client: TestClient, next: Optional[str] = None) -> httpx.Response:
+def start_login(client: TestClient, next: Optional[str] = None,
+                attempt: Optional[str] = None) -> httpx.Response:
     params = {"next": next} if next is not None else {}
+    if attempt is not None:
+        params["attempt"] = attempt
     response = client.get("/oidc/login", params=params, follow_redirects=False)
     assert response.status_code == 302
     return response
@@ -176,8 +179,12 @@ def parse_result(response: httpx.Response):
     return target, {k: v[0] for k, v in parse_qs(fragment).items()}
 
 
-def login(client: TestClient, idp: FakeIdP, next: Optional[str] = None):
-    code, state = idp.authorize(start_login(client, next).headers["location"])
+ATTEMPT = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+
+def login(client: TestClient, idp: FakeIdP, next: Optional[str] = None,
+          attempt: Optional[str] = None):
+    code, state = idp.authorize(start_login(client, next, attempt).headers["location"])
     return parse_result(callback(client, code=code, state=state))
 
 
@@ -307,6 +314,32 @@ class TestFlow:
         target, result = parse_result(callback(oidc_client, error="access_denied", state=state))
         assert target == "/x"
         assert result["oidc_error"] == "SUSEID denied the login."
+
+    def test_attempt_is_returned(self, oidc_client, idp):
+        # the frontend only accepts a token from the login attempt it started
+        _, result = login(oidc_client, idp, attempt=ATTEMPT)
+        assert result["oidc_attempt"] == ATTEMPT and "oidc_token" in result
+
+    def test_attempt_is_returned_with_errors(self, oidc_client, idp):
+        idp.claims["email"] = ""
+        _, result = login(oidc_client, idp, attempt=ATTEMPT)
+        assert result["oidc_attempt"] == ATTEMPT and "oidc_error" in result
+
+    def test_attempt_is_returned_when_idp_unreachable(self, oidc_client, idp):
+        idp.down = True
+        _, result = parse_result(start_login(oidc_client, attempt=ATTEMPT))
+        assert result["oidc_attempt"] == ATTEMPT and "unavailable" in result["oidc_error"]
+
+    @pytest.mark.parametrize("attempt", [None, "", "short", "x" * 65, "a" * 20 + "#oidc_token=x",
+                                         "a" * 20 + "&x=1"])
+    def test_invalid_attempt_is_dropped(self, oidc_client, idp, attempt):
+        _, result = login(oidc_client, idp, attempt=attempt)
+        assert "oidc_token" in result and "oidc_attempt" not in result
+
+    def test_forged_callback_gets_no_attempt(self, oidc_client, idp):
+        code, _ = idp.authorize(start_login(oidc_client, attempt=ATTEMPT).headers["location"])
+        _, result = parse_result(callback(oidc_client, code=code, state="forged"))
+        assert "oidc_attempt" not in result and "oidc_token" not in result
 
     def test_idp_unreachable_on_login(self, oidc_client, idp):
         idp.down = True
@@ -638,6 +671,21 @@ class TestSessions:
         dbsession.expire_all()
         assert dbsession.get(AuthSession, jti) is None
 
+    def test_deactivation_revokes_sessions(self, oidc_client, dbsession):
+        admin_token = password_login(oidc_client)
+        user = add_user(dbsession, "victor", "victor@example.com")
+        token, _ = create_access_token(db=dbsession, user=user, expires_delta=timedelta(hours=1))
+        other, _ = create_access_token(db=dbsession, user=user, expires_delta=timedelta(hours=1))
+        oidc_client.post("/logout", headers=bearer(other))
+        assert oidc_client.delete("/users/victor", headers=bearer(admin_token)).status_code == 200
+        assert oidc_client.patch("/users/victor", headers=bearer(admin_token)).status_code == 200
+        # reactivated, but tokens from before stay dead, including the logged-out one
+        assert oidc_client.get("/users", headers=bearer(token)).status_code == 401
+        assert oidc_client.get("/users", headers=bearer(other)).status_code == 401
+        assert self.session_of(dbsession, token).revoked_at is not None
+        # other users' sessions are untouched
+        assert oidc_client.get("/users", headers=bearer(admin_token)).status_code == 200
+
     def test_deactivated_user_loses_access(self, oidc_client, dbsession):
         token = password_login(oidc_client)
         user = dbsession.execute(select(User).where(User.username == TEST_USER.username)).scalar_one()
@@ -711,10 +759,22 @@ class TestClaimsMapping:
                ("a1b2c3", "alice", "alice@example.com")
         assert count_users(dbsession) == users
 
-    def test_link_legacy_account_by_verified_email(self, dbsession):
-        existing = add_user(dbsession, "aanders", "Alice@Example.COM")
-        user = self.authenticate(dbsession, email_verified=True)
-        assert (user.id, user.username) == (existing.id, "alice")
+    @pytest.mark.parametrize("email", ["alice@example.com", "Alice@Example.COM"])
+    def test_no_link_by_verified_email_either(self, dbsession, email):
+        # only communityUid links legacy accounts; who owns this one, an admin has to decide
+        existing = add_user(dbsession, "aanders", email)
+        users = count_users(dbsession)
+        with pytest.raises(OIDCLoginError, match="email address is already used"):
+            self.authenticate(dbsession, email_verified=True)
+        dbsession.refresh(existing)
+        assert (existing.username, existing.oidc_sub) == ("aanders", None)
+        assert count_users(dbsession) == users
+
+    def test_no_link_by_email_with_case_variants(self, dbsession):
+        add_user(dbsession, "one", "alice@example.com")
+        add_user(dbsession, "two", "Alice@example.com")
+        with pytest.raises(OIDCLoginError, match="email address is already used"):
+            self.authenticate(dbsession, email_verified=True)
 
     @pytest.mark.parametrize("verified", [None, False, "true"])
     def test_no_link_by_unverified_email(self, dbsession, verified):
@@ -815,6 +875,15 @@ class TestClaimsMapping:
     def test_overlong_claim(self, dbsession):
         with pytest.raises(OIDCLoginError, match="could not be stored"):
             self.authenticate(dbsession, given_name="x" * 300)
+        assert self.authenticate(dbsession).username == "alice"
+
+    @pytest.mark.parametrize("claim", ["sub", "communityUid"])
+    def test_no_half_created_account(self, dbsession, claim):
+        # an account without its OIDC identity would block the next login (email already used)
+        users = count_users(dbsession)
+        with pytest.raises(OIDCLoginError, match="could not be stored"):
+            self.authenticate(dbsession, **{claim: "x" * 300})
+        assert count_users(dbsession) == users
         assert self.authenticate(dbsession).username == "alice"
 
     def test_recycled_username_does_not_take_over(self, dbsession):
