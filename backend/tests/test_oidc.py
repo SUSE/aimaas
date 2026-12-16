@@ -15,9 +15,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from jose import jwt as jose_jwt
 from joserfc import jwt
-from joserfc.jwk import RSAKey
+from joserfc.jwk import OctKey, RSAKey
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -212,7 +211,7 @@ class TestFlow:
                ("alice@example.com", "Alice", "Anders", "a1b2c3")
         assert user.password is None
         assert result["username"] == "alice"
-        assert jose_jwt.decode(result["oidc_token"], settings.secret)["sub"] == "alice"
+        assert jwt.decode(result["oidc_token"], OctKey.import_key(settings.secret)).claims["sub"] == "alice"
         response = oidc_client.get("/users",
                                    headers={"Authorization": f"Bearer {result['oidc_token']}"})
         assert response.status_code == 200
@@ -584,7 +583,7 @@ def password_login(client: TestClient) -> str:
 
 class TestSessions:
     def session_of(self, db, token):
-        return db.get(AuthSession, jose_jwt.decode(token, settings.secret)["jti"])
+        return db.get(AuthSession, jwt.decode(token, OctKey.import_key(settings.secret)).claims["jti"])
 
     def test_logout_revokes_token(self, oidc_client):
         token = password_login(oidc_client)
@@ -704,8 +703,8 @@ class TestSessions:
         {"sub": TEST_USER.username, "jti": "made-up"},
     ])
     def test_token_without_session(self, oidc_client, claims):
-        token = jose_jwt.encode({**claims, "exp": datetime.now(timezone.utc) + timedelta(hours=1)},
-                                settings.secret)
+        exp = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
+        token = jwt.encode({"alg": "HS256"}, {**claims, "exp": exp}, OctKey.import_key(settings.secret))
         assert oidc_client.get("/users", headers=bearer(token)).status_code == 401
 
     def test_renamed_user_keeps_token_and_old_name_is_not_inherited(self, oidc_client, idp,

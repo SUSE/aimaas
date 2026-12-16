@@ -5,7 +5,9 @@ from typing import Optional,  Tuple, Callable
 
 from fastapi import HTTPException, Depends, Request
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
+from joserfc import jwt
+from joserfc.errors import JoseError
+from joserfc.jwk import OctKey
 from sqlalchemy import delete
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm.session import Session
@@ -43,8 +45,8 @@ def create_access_token(db: Session, user: User, expires_delta: timedelta,
                           expires_at=expire, id_token=id_token)
     db.add(session)
     db.commit()
-    payload = {'sub': user.username, 'jti': session.id, 'exp': expire}
-    return jwt.encode(payload, key=s.secret, algorithm=s.pwd_hash_alg), expire
+    payload = {'sub': user.username, 'jti': session.id, 'exp': int(expire.timestamp())}
+    return jwt.encode({'alg': s.pwd_hash_alg}, payload, OctKey.import_key(s.secret)), expire
 
 
 async def current_session(token: str = Depends(oauth2_scheme),
@@ -55,8 +57,9 @@ async def current_session(token: str = Depends(oauth2_scheme),
         headers={'WWW-Authenticate': 'Bearer'},
     )
     try:
-        payload = jwt.decode(token, s.secret, algorithms=[s.pwd_hash_alg])
-    except JWTError:
+        payload = jwt.decode(token, OctKey.import_key(s.secret), algorithms=[s.pwd_hash_alg]).claims
+        jwt.JWTClaimsRegistry().validate(payload)
+    except JoseError:
         raise credentials_exception
     # tokens from before server-side sessions have no jti and are no longer accepted
     session = db.get(AuthSession, payload.get('jti') or '')
