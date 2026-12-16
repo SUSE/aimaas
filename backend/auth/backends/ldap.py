@@ -2,6 +2,7 @@ from functools import cached_property
 from typing import Optional, Any
 
 from ldap3 import Server, Connection, LEVEL, ALL_ATTRIBUTES, SYNC, Entry
+from sqlalchemy import select
 
 from ...config import settings
 from ...schemas.auth import UserCreateSchema
@@ -56,6 +57,12 @@ class Backend(AbstractBackend):
             return UserCreateSchema(password="", **params)
 
     def get_user(self, user_data: UserCreateSchema) -> Optional[User]:
+        # a SUSEID login renames the account, but keeps the UCS username as communityUid
+        user = self.db.execute(
+            select(User).where(User.oidc_community_uid == user_data.username)
+        ).scalar()
+        if user is not None:
+            return user
         user, _ = get_or_create_user(db=self.db, data=user_data)
         return user
 

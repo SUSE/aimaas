@@ -11,6 +11,11 @@ class Token(BaseModel):
     access_token: str
     token_type: str
     expiration_date: datetime
+    username: str
+
+
+class LogoutSchema(BaseModel):
+    logout_url: Optional[str]
 
 
 class BaseUserSchema(BaseModel):
