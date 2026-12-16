@@ -73,6 +73,7 @@ async def authenticated_user(session: AuthSession = Depends(current_session)) ->
 
 def revoke_session(db: Session, session: AuthSession) -> None:
     session.revoked_at = datetime.now(timezone.utc)
+    session.id_token = None  # only needed for logging out at the IDP, so less sensitive data is at rest
     db.commit()
 
 

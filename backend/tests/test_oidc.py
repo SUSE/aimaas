@@ -612,6 +612,9 @@ class TestSessions:
         assert query["post_logout_redirect_uri"] == "https://testserver/"
         assert "state" not in query
         assert oidc_client.get("/users", headers=bearer(token)).status_code == 401
+        session = self.session_of(dbsession, token)
+        dbsession.refresh(session)
+        assert session.revoked_at is not None and session.id_token is None
 
     @pytest.mark.parametrize("setting, value, expected", [
         ("post_logout_redirect_uri", "https://aimaas.example/bye", "https://aimaas.example/bye"),
@@ -674,7 +677,8 @@ class TestSessions:
     def test_deactivation_revokes_sessions(self, oidc_client, dbsession):
         admin_token = password_login(oidc_client)
         user = add_user(dbsession, "victor", "victor@example.com")
-        token, _ = create_access_token(db=dbsession, user=user, expires_delta=timedelta(hours=1))
+        token, _ = create_access_token(db=dbsession, user=user, expires_delta=timedelta(hours=1),
+                                       id_token="header.payload.signature")
         other, _ = create_access_token(db=dbsession, user=user, expires_delta=timedelta(hours=1))
         oidc_client.post("/logout", headers=bearer(other))
         assert oidc_client.delete("/users/victor", headers=bearer(admin_token)).status_code == 200
@@ -682,7 +686,9 @@ class TestSessions:
         # reactivated, but tokens from before stay dead, including the logged-out one
         assert oidc_client.get("/users", headers=bearer(token)).status_code == 401
         assert oidc_client.get("/users", headers=bearer(other)).status_code == 401
-        assert self.session_of(dbsession, token).revoked_at is not None
+        session = self.session_of(dbsession, token)
+        dbsession.refresh(session)
+        assert session.revoked_at is not None and session.id_token is None
         # other users' sessions are untouched
         assert oidc_client.get("/users", headers=bearer(admin_token)).status_code == 200
 

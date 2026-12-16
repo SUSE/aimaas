@@ -99,7 +99,7 @@ def deactivate_user(db: Session, user_id: Optional[int] = None,
     # otherwise reactivating the user would revive tokens they had logged out of in the meantime
     db.execute(update(AuthSession)
                .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
-               .values(revoked_at=datetime.now(timezone.utc)))
+               .values(revoked_at=datetime.now(timezone.utc), id_token=None))
     db.commit()
     return True
 
