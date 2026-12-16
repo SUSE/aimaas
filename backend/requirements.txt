@@ -4,13 +4,13 @@ fastapi
 fastapi-pagination[sqlalchemy]<0.12
 httpx
 itsdangerous
+joserfc
 ldap3
 bcrypt==4.3.0
 passlib[bcrypt]==1.7.4
 psycopg2-binary
 pydantic<2
 python-dotenv
-python-jose[cryptography]
 python-multipart
 SQLAlchemy
 uvicorn
