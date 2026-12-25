@@ -15,7 +15,7 @@
     "lodash": "^4.17.21",
     "suse-bootstrap5-theme": "^1.1.2",
     "vue": "^3.4.33",
-    "vue-router": "^4.4.0"
+    "vue-router": "^5.7.6"
   },
   "devDependencies": {
     "@rushstack/eslint-patch": "^1.8.0",
